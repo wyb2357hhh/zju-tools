@@ -1,0 +1,13 @@
+/zju-course/upstream/
+/zju-course/.install-*/
+/plugins/zju-tools/.mcp.json*
+/cc98-mcp/client-id.txt
+__pycache__/
+*.py[cod]
+node_modules/
+.env*
+*.env
+*.dpapi
+*.log
+data/
+sessions/

@@ -1,0 +1,17 @@
+{
+  "name": "zju-tools",
+  "version": "1.0.0",
+  "description": "用本机 CC98 和 ZJU MCP 查论坛、课程、课表、校园通知及其他浙大服务。",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "浙大助手 · CC98 & ZJU",
+    "shortDescription": "搜 CC98 帖子，查浙大课程、课表和校内通知",
+    "category": "Productivity",
+    "defaultPrompt": [
+      "用 CC98 找近期选课经验，附原帖链接。",
+      "查一下我这周的浙大课表。",
+      "结合查老师和 CC98 对比课程评价。"
+    ]
+  }
+}

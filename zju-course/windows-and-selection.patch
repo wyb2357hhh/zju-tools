@@ -1,0 +1,188 @@
+diff --git a/lib/chalaoshi/index.ts b/lib/chalaoshi/index.ts
+index ae95630..9188ace 100644
+--- a/lib/chalaoshi/index.ts
++++ b/lib/chalaoshi/index.ts
+@@ -18,6 +18,7 @@ import path from "node:path";
+ import { BadResponse, ConfigError, RemoteRejected, TransportError } from "../core/errors.ts";
+ import { log, debug } from "../core/output.ts";
+ import { requireReachable } from "../core/reach.ts";
++import { openWindowsContext } from "./system-proxy.ts";
+ 
+ export const SITE = "https://chalaoshi.de";
+ export const API = "https://api.chalaoshi.de";
+@@ -38,6 +39,8 @@ export const requirements: ModuleRequirements = {
+  */
+ let preflightDone = false;
+ async function preflight(): Promise<void> {
++  // Windows uses the per-site system proxy. The shared probe only tests direct access.
++  if (process.platform === "win32") return;
+   if (preflightDone) return;
+   await requireReachable(["chalaoshi.de"]);
+   preflightDone = true;
+@@ -426,6 +429,8 @@ export class Chalaoshi {
+ }
+ 
+ export async function openChalaoshi(): Promise<{ ctx: Context; client: Chalaoshi; close(): void }> {
+-  const ctx = await openContext(requirements, { timeout: 20000 });
++  const ctx = process.platform === "win32"
++    ? await openWindowsContext(requirements)
++    : await openContext(requirements, { timeout: 20000 });
+   return { ctx, client: new Chalaoshi(ctx), close: () => ctx.close() };
+ }
+diff --git a/lib/zdbk/selection-cli.ts b/lib/zdbk/selection-cli.ts
+index 62f590d..db6319a 100644
+--- a/lib/zdbk/selection-cli.ts
++++ b/lib/zdbk/selection-cli.ts
+@@ -73,7 +73,7 @@ export const selectionCommands: Record<string, Command> = {
+     const courses = (await searchAll(xk, { keyword: (f.keyword as string).trim(), onlyAvailable: bool(f, "only-available") })).map(courseView);
+     return { count: courses.length, courses };
+   }),
+-  sections: read("一门课的教学班：教师、时间、地点、余量与容量", { course: COURSE, teacher: TEACHER, time: TIME, section: SECTION }, async (xk, f) => {
++  sections: read("教学班的教师、时间、地点、余量（可为负）、容量及本专业和全部待筛选人数（pendingMajor、pendingTotal，未区分志愿顺序）", { course: COURSE, teacher: TEACHER, time: TIME, section: SECTION }, async (xk, f) => {
+     const sections = (await taskSections(xk, target(f))).map(sectionView);
+     return { count: sections.length, sections };
+   }),
+diff --git a/lib/zdbk/selection-task.ts b/lib/zdbk/selection-task.ts
+index cb88a06..ec9f00a 100644
+--- a/lib/zdbk/selection-task.ts
++++ b/lib/zdbk/selection-task.ts
+@@ -9,11 +9,12 @@ export interface CourseTarget { course: string; teacher?: string; time?: string;
+ const text = (v: unknown, joiner = "、") => htmlToText(String(v ?? "")).split("\n").map(x => x.trim()).filter(x => x && x !== "--").join(joiner);
+ const put = (key: string, value: string | number | null | undefined) => value === "" || value === null || value === undefined ? {} : { [key]: value };
+ 
+-/** 一个教学班：班号 section 用于消歧（--section），remaining/capacity 为余量与容量。 */
++/** 班号 section 用于消歧。待定人数包含各志愿，缺失或隐藏时省略，保留真实的 0。 */
+ export const sectionView = (r: Record<string, unknown>) => ({
+   ...put("course", text(r.kcmc)), code: String(r.kcdm ?? ""), section: String(r.xkkh ?? ""), ...put("teacher", text(r.jsxm)),
+   ...put("time", text(r.sksj, "；")), ...put("location", text(r.skdd, "；")), ...put("term", text(r.xxq)), ...put("exam", text(r.kssj ?? r.vkssj)),
+   ...put("remaining", r.remaining as number | null), ...put("capacity", r.capacity as number | null),
++  ...put("pendingMajor", r.pendingMajor as number | null), ...put("pendingTotal", r.pendingTotal as number | null),
+ });
+ /** 课程（未展开教学班）：kcxx 形如「0~3.0~3.0-0.0」，第二段是学分。 */
+ export const courseView = (r: Record<string, unknown>) => ({
+diff --git a/lib/zdbk/xsxk.ts b/lib/zdbk/xsxk.ts
+index 8820e56..9b587ec 100644
+--- a/lib/zdbk/xsxk.ts
++++ b/lib/zdbk/xsxk.ts
+@@ -91,9 +91,14 @@ export function selectionState(row: SelectionRow): "selected" | "pending" | "unk
+   return string(row.sxbj) === "1" ? "selected" : string(row.sxbj) === "0" ? "pending" : "unknown";
+ }
+ export function parseCapacity(value: unknown): { remaining: number | null; capacity: number | null } {
+-  const m = string(value).match(/^\s*(\d+)\s*\/\s*(\d+)\s*$/);
++  const m = string(value).match(/^\s*(-?\d+)\s*\/\s*(\d+)\s*$/);
+   return m ? { remaining: Number(m[1]), capacity: Number(m[2]) } : { remaining: null, capacity: null };
+ }
++// 自主选课教学班的 yxrs 为“本专业待定~全部待定”。补退选页面的同名字段含义不同。
++function parsePending(value: unknown, ylxs: string) {
++  const m = ylxs === "2" ? null : string(value).match(/^\s*(\d+)\s*~\s*(\d+)\s*$/);
++  return m ? { pendingMajor: Number(m[1]), pendingTotal: Number(m[2]) } : { pendingMajor: null, pendingTotal: null };
++}
+ function pageForm(page = 1, size = 20): Record<string, string> {
+   if (!Number.isInteger(page) || page < 1 || !Number.isInteger(size) || size < 1 || size > 50) throw new ConfigError("page 必须为正整数，size 必须为 1–50");
+   return { kspage: String((page - 1) * size + 1), jspage: String(page * size) };
+@@ -170,7 +175,7 @@ export class Xsxk {
+     const items = rows(await this.z.postJson(this.url("cxZzxkGhbDdkcList"), { ...searchForm(c, opts), ...pageForm(opts.page, opts.size) }), "搜索结果");
+     return { items: items.map(row => ({ ...row, query: { course: row.kcdm, pool: row.xkkh, category: "xk_9", search: opts } })), page: opts.page ?? 1, size: opts.size ?? 20, hasMore: items.length === (opts.size ?? 20) };
+   }
+-  async sections(query: SectionQuery): Promise<(SelectionRow & { remaining: number | null; capacity: number | null; choice: SelectionTarget })[]> {
++  async sections(query: SectionQuery): Promise<(SelectionRow & ReturnType<typeof parseCapacity> & ReturnType<typeof parsePending> & { choice: SelectionTarget })[]> {
+     const c = await this.context();
+     const course = required(query.course, "course"), pool = required(query.pool, "pool"), dl = required(query.category, "category");
+     assertTerm(pool, c, true);
+@@ -180,7 +185,10 @@ export class Xsxk {
+       dl, xn: c.xn, xq: c.xq, kcdm: course, xkkh: pool, ylxs: c.ylxs,
+       ...(dl === "xk_9" ? searchForm(c, query.search!) : {}),
+     }), "教学班列表", course);
+-    return items.map(row => ({ ...row, ...parseCapacity(row.rs), choice: { ...query, xkkh: row.xkkh } }));
++    return items.map(row => ({
++      ...row, ...parseCapacity(row.rs), ...parsePending(row.yxrs, c.ylxs),
++      choice: { ...query, xkkh: row.xkkh },
++    }));
+   }
+ 
+   private async mutate(action: SelectionWriteResult["action"], name: string, form: Record<string, string>, target: unknown,
+diff --git a/references/commands.md b/references/commands.md
+index 8fa4a3e..bb475ab 100644
+--- a/references/commands.md
++++ b/references/commands.md
+@@ -222,7 +222,7 @@ zju zdbk selection search --keyword VALUE [--only-available] 按课程名搜索
+ ### zdbk selection sections
+ 
+ ```text
+-zju zdbk selection sections --course VALUE [--teacher VALUE] [--time VALUE] [--section VALUE] 一门课的教学班：教师、时间、地点、余量与容量
++zju zdbk selection sections --course VALUE [--teacher VALUE] [--time VALUE] [--section VALUE] 教学班的教师、时间、地点、余量（可为负）、容量及本专业和全部待筛选人数（pendingMajor、pendingTotal，未区分志愿顺序）
+ ```
+ 
+ `--course`：文本/路径，必填；`--teacher`：文本/路径；`--time`：文本/路径；`--section`：文本/路径。
+diff --git a/references/zdbk-selection.md b/references/zdbk-selection.md
+index 98ba6fe..d23d337 100644
+--- a/references/zdbk-selection.md
++++ b/references/zdbk-selection.md
+@@ -7,7 +7,7 @@
+ 统一前缀 `node scripts/zju.ts zdbk selection`。日常命令传课程名、教师、时间或明确的教学班；分页、课程池和原搜索条件在内部保存。
+ 
+ - `search --keyword 课程关键词` 找本学期开设的课程：课程名、代码、学分、类别、开课学院；只要有余量的加 `--only-available`。
+-- `sections --course 课程名 [--teacher 教师 --time 时间]` 列出教学班：教师、时间、地点、考试时间、余量 remaining 与容量 capacity，班号在 section。
++- `sections --course 课程名 [--teacher 教师 --time 时间]` 列出教学班、教师、时间、地点、考试时间和班号 section。remaining 为余量（可为负），capacity 为容量。pendingMajor 是本专业待筛选人数，pendingTotal 是全部待筛选人数，后者已包含前者。未区分志愿次序。人数隐藏、缺失或格式异常时省略相应字段，不能当成 0。仅在余量为正时可计算 pendingTotal / remaining 作为报名压力参考，不能据此推算中签率。
+ - `select --course 课程名 --teacher 教师 --confirm` 自动定位并保存志愿，歧义时列候选；还不唯一时用 `--section 班号`。
+ - `reorder --course 课程名 --order '教师甲|教师乙' --confirm` 按完整志愿顺序排序；同名教师可写班号。
+ - `drop --course 课程名 --teacher 教师 --confirm` 定位已有志愿后退选。
+diff --git a/lib/chalaoshi/system-proxy.ts b/lib/chalaoshi/system-proxy.ts
+new file mode 100644
+index 0000000..c0c1f33
+--- /dev/null
++++ b/lib/chalaoshi/system-proxy.ts
+@@ -0,0 +1,53 @@
++import { execFile } from "node:child_process";
++import { Agent } from "node:https";
++import path from "node:path";
++import { promisify } from "node:util";
++import { HttpClient } from "../core/http.ts";
++import { TransportError } from "../core/errors.ts";
++import type { Context } from "../webvpn/transport.ts";
++
++// Ask Windows for the effective proxy, including per-site bypass rules. Never set
++// process-wide proxy variables or change a shared agent.
++const lookup = String.raw`
++$ErrorActionPreference = "Stop"
++$proxy = [System.Net.WebRequest]::GetSystemWebProxy()
++$routes = @{}
++foreach ($hostName in "chalaoshi.de","api.chalaoshi.de") {
++  $uri = [uri]("https://" + $hostName + "/")
++  if ($proxy.IsBypassed($uri)) { $routes[$hostName] = $null }
++  else { $routes[$hostName] = $proxy.GetProxy($uri).AbsoluteUri }
++}
++$routes | ConvertTo-Json -Compress
++`;
++
++export async function openWindowsContext(requirements: Context["requirements"]): Promise<Context> {
++  const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
++  const agents = new Map<string, Agent>();
++  try {
++    const { stdout } = await promisify(execFile)(powershell, ["-NoProfile", "-NonInteractive", "-Command", lookup],
++      { windowsHide: true, timeout: 10000, encoding: "utf8" });
++    const routes = JSON.parse(stdout.trim());
++    for (const host of ["chalaoshi.de", "api.chalaoshi.de"]) {
++      const proxy = routes[host];
++      if (proxy === null) continue;
++      if (typeof proxy !== "string" || !["http:", "https:"].includes(new URL(proxy).protocol)) throw Error();
++      agents.set(host, new Agent({ keepAlive: true, proxyEnv: { HTTPS_PROXY: proxy } }));
++    }
++  } catch {
++    for (const agent of agents.values()) agent.destroy();
++    throw new TransportError("查老师无法读取 Windows 系统 HTTP(S) 代理，请检查系统代理设置。");
++  }
++  const http = new HttpClient({
++    timeout: 20000,
++    agentFor: url => url.protocol === "https:" && !url.port ? agents.get(url.hostname) : undefined,
++  });
++  return {
++    requirements, transport: "direct", http, resolve: url => url,
++    fetch: (url, opts) => http.request(url, opts),
++    fetchFollow: (url, opts) => http.requestFollow(url, opts),
++    close() {
++      http.destroy();
++      for (const agent of agents.values()) agent.destroy();
++    },
++  };
++}
